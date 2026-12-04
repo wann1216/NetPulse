@@ -24,15 +24,29 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: 安装 Android 构建工具
-        uses: android-actions/setup-android@v3
-
+      # ubuntu-latest 自带 Android SDK（ANDROID_HOME=/usr/local/lib/android/sdk），
+      # 不再用 android-actions/setup-android（它要现下 cmdline-tools，这里下不动）
       - name: 装 platform 与 build-tools
         run: |
-          yes | sdkmanager --licenses >/dev/null 2>&1 || true
-          sdkmanager "platforms;android-33" "build-tools;34.0.0"
+          set -e
           echo "ANDROID_HOME=$ANDROID_HOME"
-          ls "$ANDROID_HOME/build-tools/34.0.0" | head -8
+          echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT"
+          ls "$ANDROID_HOME" || true
+
+          SDKM="$(find "$ANDROID_HOME" -maxdepth 4 -name sdkmanager -type f 2>/dev/null | head -1)"
+          if [ -z "$SDKM" ]; then
+            echo "[RED] 找不到 sdkmanager，看看 SDK 目录结构"
+            find "$ANDROID_HOME" -maxdepth 2 -type d | head -20
+            exit 1
+          fi
+          echo "sdkmanager: $SDKM"
+
+          yes | "$SDKM" --licenses >/dev/null 2>&1 || true
+          "$SDKM" "platforms;android-33" "build-tools;34.0.0" || {
+            echo "[RED] sdkmanager 装包失败"; exit 1; }
+          echo "--- 结果 ---"
+          ls "$ANDROID_HOME/platforms" || true
+          ls "$ANDROID_HOME/build-tools" || true
 
       - name: 计算版本号
         id: ver
