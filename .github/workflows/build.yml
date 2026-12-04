@@ -1,0 +1,146 @@
+name: build-release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '版本号（如 2.8，不带 v）'
+        required: true
+        default: '2.8'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: 安装 Android 构建工具
+        uses: android-actions/setup-android@v3
+
+      - name: 装 platform 与 build-tools
+        run: |
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager "platforms;android-33" "build-tools;34.0.0"
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          ls "$ANDROID_HOME/build-tools/34.0.0" | head -8
+
+      - name: 计算版本号
+        id: ver
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            V="${{ inputs.version }}"
+          else
+            V="${GITHUB_REF_NAME#v}"
+          fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "版本: $V"
+
+      # 仓库自带的 build.sh 是给 Windows 写的（aapt2.exe / javac.exe / r8.jar 都在仓库外的 andro/ 目录），
+      # 这里按同样的五步用 Actions 的 Android SDK 重走一遍。
+      - name: 编译资源并链接清单
+        run: |
+          set -e
+          BT="$ANDROID_HOME/build-tools/34.0.0"
+          ANDROID_JAR="$ANDROID_HOME/platforms/android-33/android.jar"
+          rm -rf build && mkdir -p build/classes build/dex build/res out
+
+          echo "[1/5] aapt2 compile"
+          "$BT/aapt2" compile --dir res -o build/res/
+
+          echo "[2/5] aapt2 link"
+          "$BT/aapt2" link -o build/base.apk \
+            --manifest AndroidManifest.xml \
+            -I "$ANDROID_JAR" \
+            --min-sdk-version 26 --target-sdk-version 33 \
+            build/res/*.flat
+          ls -lh build/base.apk
+
+      - name: 编译 Java
+        run: |
+          set -e
+          ANDROID_JAR="$ANDROID_HOME/platforms/android-33/android.jar"
+          echo "[3/5] javac"
+          find src -name '*.java' | head -20
+          javac -encoding UTF-8 --release 8 -nowarn \
+            -cp "$ANDROID_JAR" -d build/classes \
+            $(find src -name '*.java')
+          find build/classes -name '*.class' | head -8
+
+      - name: D8 转 dex
+        run: |
+          set -e
+          BT="$ANDROID_HOME/build-tools/34.0.0"
+          ANDROID_JAR="$ANDROID_HOME/platforms/android-33/android.jar"
+          echo "[4/5] d8"
+          "$BT/d8" --release --min-api 26 --lib "$ANDROID_JAR" \
+            --output build/dex $(find build/classes -name '*.class')
+          ls -lh build/dex/
+
+      - name: 打包并签名
+        run: |
+          set -e
+          V="${{ steps.ver.outputs.version }}"
+          BT="$ANDROID_HOME/build-tools/34.0.0"
+
+          echo "[5/5] 装 dex 进 apk"
+          cp build/base.apk build/app-unsigned.apk
+          python3 - <<'EOF'
+          import zipfile
+          z = zipfile.ZipFile('build/app-unsigned.apk', 'a', zipfile.ZIP_DEFLATED)
+          z.write('build/dex/classes.dex', 'classes.dex')
+          z.close()
+          print("  classes.dex 已加入")
+          EOF
+
+          echo "生成 debug keystore"
+          keytool -genkey -v -keystore debug.keystore -storepass android \
+            -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 \
+            -validity 10000 -dname "CN=Android Debug,O=Android,C=US" >/dev/null 2>&1
+
+          # 先对齐再签名（没对齐的 apk 在部分机型上装不上）
+          "$BT/zipalign" -f -p 4 build/app-unsigned.apk build/app-aligned.apk
+          "$BT/apksigner" sign --ks debug.keystore --ks-pass pass:android \
+            --key-pass pass:android --out "out/NetPulse-v${V}.apk" build/app-aligned.apk
+          "$BT/apksigner" verify --print-certs "out/NetPulse-v${V}.apk" | head -5
+          ls -lh out/
+
+      - name: 校验
+        run: |
+          V="${{ steps.ver.outputs.version }}"
+          sha256sum "out/NetPulse-v${V}.apk" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: 发布 Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.ver.outputs.version }}
+          name: v${{ steps.ver.outputs.version }}
+          generate_release_notes: true
+          files: |
+            out/NetPulse-v*.apk
+            SHA256SUMS.txt
+          body: |
+            ## NetPulse v${{ steps.ver.outputs.version }}
+
+            LevelUp 云游戏专用的网络延迟 / 抖动悬浮窗与串流日志（Android，非通用测速工具）。
+
+            ### 安装
+
+            1. 下载 `NetPulse-v*.apk`
+            2. 手机上允许「安装未知来源应用」
+            3. 打开 APK 安装
+
+            **最低系统**：Android 8.0（API 26）
+            **签名**：debug key（用于自签名分发，非应用商店发布）
+
+            校验见 `SHA256SUMS.txt`。
